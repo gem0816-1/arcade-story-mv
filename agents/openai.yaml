@@ -1,0 +1,7 @@
+interface:
+  display_name: "制作8bit游戏像素风MV"
+  short_description: "上传音频、歌词、示例图和剧情，生成专属像素角色、场景、MV 与双比例封面"
+  default_prompt: "制作8bit游戏像素风MV，使用 $arcade-story-mv 引导我上传所需素材。"
+policy:
+  allow_implicit_invocation: true
+
