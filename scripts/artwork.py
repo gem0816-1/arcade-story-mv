@@ -47,6 +47,10 @@ class Project:
         needed=missing(self.cfg,self.root)
         if needed:raise ValueError("请补充："+"；".join(REQUESTS[k] for k in needed))
         self.art=self.root/".arcade-art"
+        settings = self.art/"defaults.json"
+        self.new_collection = not settings.exists() and not any(self.art.glob("*/registered.json"))
+        default_grid = read(settings)["pixel_grid"] if settings.exists() else ("fine" if self.new_collection else "classic")
+        self.pixel_grid = self.cfg.get("pixel_grid", default_grid)
         self.refs={}
         for ref in self.cfg["references"]:
             key=asset_id(ref["id"]);src=(self.root/ref["path"]).resolve()
@@ -88,15 +92,17 @@ class Project:
             cels.append(str(cel))
         return dict(rec,original_path=str(original),paths=cels)
     def briefs(self):
+        from camera import grid_size
+        width, height = grid_size(self.pixel_grid)
         records=[]
         for key,d in self.design.items():
             layout=f'{d.get("cols",1)} 列 × {d.get("rows",1)} 行等大像素格，按行排列'
             framing={"character":"横版游戏全身小人，侧面，同一脚底基准、头身比例和服装，透明背景，每格有留白。",
-                     "scene":"无人物、无文字的横版 16:9 游戏空景。固定机位、横向地面、分层景深，留足小人活动区。",
-                     "foreground":"与对应背景同一视点和地平线的透明前景遮挡层，保留车门、栏杆等边缘。"}[d["kind"]]
+                     "scene":"无人物、无文字的横版 16:9 游戏空景。按分镜取景，描出地面透视，为镜头移动留足四周画面和小人活动区。",
+                     "foreground":"与对应背景同一视点和地平线的透明前景遮挡层，保留遮挡轮廓。穿窗时窗洞透明，前后景分开画。"}[d["kind"]]
             records.append(dict(id=key,kind=d["kind"],references=[self.refs[k]["path"] for k in d["refs"]],
                                 add_generated_masters=d.get("uses",[]),transparent_background=d["kind"]!="scene",
-                                prompt=f"根据随附示例图重新设计此项目的 {key}。剧情：{self.cfg['direction']}。{d['prompt']}。{framing} {layout}。严格 8-bit 街机游戏像素画，像素边缘清楚，有限调色板，无抗锯齿。不要文字、边框、水印或 HUD。"))
+                                prompt=f"根据随附示例图重新设计此项目的 {key}。剧情：{self.cfg['direction']}。{d['prompt']}。{framing} {layout}。8-bit 街机像素画，按 {width}×{height} 场景原生网格创作，每个空景格都留足该分辨率的真实细节。角色按其出镜尺寸刻画轮廓，有限调色板，像素边缘清楚，无抗锯齿。不要文字、边框、水印或 HUD。"))
         return records
     def register(self,key,path):
         from PIL import Image, ImageOps
@@ -127,5 +133,7 @@ class Project:
         files=[]
         for i,cel in enumerate(cells):
             name=f"{i:03}.png";cel.save(dest/name);files.append([name,file_hash(dest/name)])
+        if self.new_collection:
+            write(self.art/"defaults.json", {"pixel_grid":"fine"})
         write(self.art/key/"registered.json",dict(id=key,kind=spec["kind"],generation=gen,basis=basis,master_hash=file_hash(dest/"master.png"),cells=files,references=spec["refs"]))
 

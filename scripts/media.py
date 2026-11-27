@@ -27,16 +27,39 @@ def cover_qc(paths):
             if im.size!=sz or not colors or len(colors)>16:raise ValueError("封面规格错误："+p.name)
             result[p.name]=dict(size=sz,colors=len(colors),sha256=hashlib.sha256(im.convert("RGB").tobytes()).hexdigest())
     return result
-def encode(film,audio,w,source):
-    picture=w/"picture.tmp.mp4";pic_time=w/"clock.tmp.mp4"
-    cmd=["ffmpeg","-y","-v","error","-f","rawvideo","-pixel_format","rgb24","-video_size","480x270","-framerate","30","-i","pipe:0","-vf","scale=1920:1080:flags=neighbor:out_color_matrix=bt709","-c:v","libx264","-crf","14","-preset","veryfast","-bf","0","-colorspace","bt709","-color_trc","bt709","-color_primaries","bt709","-pix_fmt","yuv420p","-video_track_timescale","48000","-movie_timescale","48000",str(picture)]
+def picture_track(film,picture,start,stop):
+    cmd=["ffmpeg","-y","-v","error","-f","rawvideo","-pixel_format","rgb24","-video_size",f"{film.size[0]}x{film.size[1]}","-framerate","30","-i","pipe:0","-vf","scale=1920:1080:flags=neighbor:out_color_matrix=bt709","-c:v","libx264","-crf","14","-preset","veryfast","-bf","0","-colorspace","bt709","-color_trc","bt709","-color_primaries","bt709","-pix_fmt","yuv420p","-video_track_timescale","48000","-movie_timescale","48000",str(picture)]
     proc=sp.Popen(cmd,stdin=sp.PIPE)
     try:
-        for f in range(film.total):proc.stdin.write(film.frame(f).tobytes())
+        for f in range(start,stop):proc.stdin.write(film.frame(f).tobytes())
         proc.stdin.close()
         if proc.wait():raise RuntimeError("视频编码失败")
     finally:
         if proc.poll() is None:proc.kill();proc.wait()
+def preview(film, work, start=None, duration=None):
+    moving = next((r for r in film.timeline if film.cameras[r["shot"]]["mode"] != "fixed"), None)
+    if start is None:
+        start = moving["start"] if moving else 0
+        stop = moving["stop"] if moving else film.total
+    else:
+        start = round(start*30)
+        stop = film.total
+    if start < 0 or start >= film.total or (duration is not None and duration <= 0):
+        raise ValueError("预览起点应在曲内，长度须为正")
+    frames = round(duration*30) if duration is not None else min(450,stop-start)
+    stop = min(film.total,start+frames)
+    if stop <= start:
+        raise ValueError("预览至少要有一帧")
+    dest = work/"镜头预览.mp4"
+    picture_track(film,dest,start,stop)
+    v = stream(probe(dest),"video")
+    if int(v["nb_frames"]) != stop-start or (v["width"],v["height"]) != (1920,1080):
+        raise ValueError("预览规格与选段不符")
+    return dict(first_frame=start,frames=stop-start,pixel_grid=film.size,audio=False)
+
+def encode(film,audio,w,source):
+    picture=w/"picture.tmp.mp4";pic_time=w/"clock.tmp.mp4"
+    picture_track(film,picture,0,film.total)
     ticks=max(1,round(seconds(source)*48000)-(film.total-1)*1600)
     filt=rf"setts=duration=if(eq(N\,{film.total-1})\,{ticks}\,DURATION)"
     output("ffmpeg","-v","error","-y","-i",picture,"-map","0:v:0","-c","copy","-bsf:v",filt,"-movie_timescale","48000","-video_track_timescale","48000",pic_time)
@@ -70,7 +93,7 @@ def verify(movie,audio,source,film):
     try:
         while raw:=proc.stdout.read(480*270*3):
             im=np.frombuffer(raw,np.uint8).reshape(270,480,3)
-            if f in picks:worst=max(worst,float(np.abs(im.astype(np.int16)-np.asarray(film.frame(f))).mean()))
+            if f in picks:worst=max(worst,float(np.abs(im.astype(np.int16)-np.asarray(film.frame(f).resize((480,270), NEAR))).mean()))
             for i,k in vocals.get(f,[]):
                 rail=film.active(f).index(i);layer=np.asarray(film.rail(i,k,rail>0))
                 m=np.all(layer[:,:,:3]==[255,211,129],axis=2)&(layer[:,:,3]>127);h,w=m.shape
@@ -86,17 +109,19 @@ def verify(movie,audio,source,film):
         if proc.poll() is None and f!=film.total:proc.kill()
         proc.wait()
     if f!=film.total or worst>10 or proc.returncode:raise ValueError("成片解码或画面比对失败")
-    return dict(frames=f,beats=len(film.timeline),lyric_lines=len(film.cues),highlight_onsets_checked=sum(map(len,vocals.values())),timing=film.status,source_audio_decoded_equal=True,identical_audio_packets=count,near_static_stage_seconds=round(longest/30,3),needs_visual_review=longest>150,mean_pixel_error_max=round(worst,3))
+    return dict(pixel_grid=film.size,frames=f,beats=len(film.timeline),lyric_lines=len(film.cues),highlight_onsets_checked=sum(map(len,vocals.values())),timing=film.status,source_audio_decoded_equal=True,identical_audio_packets=count,near_static_stage_seconds=round(longest/30,3),needs_visual_review=longest>150,mean_pixel_error_max=round(worst,3))
 def planning(film,w):
     from artwork import write
+    from camera import LABELS
     rows=[];md=["| 起止时间 | 歌词 | 变化类型 | 具体画面 | UI 变化 |","|---|---|---|---|---|"]
     def tc(f):return f"{f//1800:02}:{(f%1800)/30:06.3f}"
     for r in film.timeline:
         shot=film.all_shots[r["shot"]];a,b=r["a"],r["b"]
         lines=[c["text"] for c in film.cues if c["frames"][0]<b and c["end"]>a]
-        row=dict(**r,visual=shot.get("visual",shot["quest"]),lyrics=lines)
+        camera=film.cameras[r["shot"]]
+        row=dict(**r,camera=camera,visual=shot.get("visual",shot["quest"]),lyrics=lines)
         rows.append(row)
-        cols=[tc(a)+"–"+tc(b)," / ".join(lines) or "纯音乐","通关界面" if r["ending"] else shot.get("change","角色／场景"),row["visual"],"固定片名与声场条" if r["ending"] else shot["quest"]]
+        cols=[tc(a)+"–"+tc(b)," / ".join(lines) or "纯音乐","通关界面" if r["ending"] else shot.get("change","角色／场景"),row["visual"]+"（"+LABELS[camera["mode"]]+"）","固定片名与声场条" if r["ending"] else shot["quest"]]
         md.append("| "+" | ".join(str(x).replace("|","／").replace("\n"," ") for x in cols)+" |")
     (w/"节拍表.md").write_text("\n".join(md)+"\n","utf-8-sig");write(w/"timeline.json",rows);write(w/"timing.json",film.cues)
 def sheets(film,w):
@@ -112,5 +137,5 @@ def sheets(film,w):
             im.save(w/f"{prefix}-{a//12+1:02}.png")
     import math
     page([(bitmap(paths[0]),key) for key,paths in film.assets.items()],"design")
-    page([(film.frame((r["a"]+r["b"]-1)//2),f'{i+1:02}  '+film.all_shots[r["shot"]]["quest"]) for i,r in enumerate(film.timeline)],"storyboard")
+    page([(film.frame((r["a"]+r["b"]-1)//2).resize((320,180),NEAR),f'{i+1:02}  '+film.all_shots[r["shot"]]["quest"]) for i,r in enumerate(film.timeline)],"storyboard")
 

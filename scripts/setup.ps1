@@ -1,5 +1,6 @@
 param(
     [switch]$Acoustic,
+    [switch]$Spatial,
     [string]$Environment = (Join-Path $env:LOCALAPPDATA 'arcade-story-mv\venv'),
     [string]$Python = ''
 )
@@ -20,6 +21,10 @@ if (-not (Test-Path -LiteralPath $exe)) {
 }
 & $exe -m pip install --disable-pip-version-check -r (Join-Path $PSScriptRoot 'requirements.txt')
 if ($LASTEXITCODE -ne 0) { throw 'Base dependencies did not install.' }
+if ($Spatial) {
+    & $exe -m pip install --disable-pip-version-check 'moderngl==5.13.0'
+    if ($LASTEXITCODE -ne 0) { throw 'Spatial camera dependencies did not install.' }
+}
 if ($Acoustic) {
     $hasTorch = & $exe -c "import importlib.util as u; print(int(u.find_spec('torch') is not None and u.find_spec('torchaudio') is not None))"
     if ($hasTorch -ne '1') {

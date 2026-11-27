@@ -1,9 +1,10 @@
-"""Fixed-camera pixel stages, beat clock, karaoke and two native cover layouts."""
+"""Pixel stages, camera paths, beat clock, karaoke and two native cover layouts."""
 import bisect, math
 from functools import lru_cache
 from pathlib import Path
 import numpy as np
 from PIL import Image,ImageDraw,ImageFont,ImageOps
+from camera import background_margin, camera_spec, finite, grid_size, pose, project as project_plane
 from features import analyse
 from lyrics import make_cues,read_rows
 NEAR=Image.Resampling.NEAREST
@@ -55,14 +56,34 @@ class Film:
     def __init__(self,project):
         self.project=project;self.cfg=cfg=project.cfg;self.title=cfg["title"].strip()
         if not self.title:raise ValueError("请填写本曲片名")
-        self.assets={k:project.record(k)["paths"] for k in project.design}
+        self.records = {key: project.record(key) for key in project.design}
+        self.assets = {key: record["paths"] for key, record in self.records.items()}
+        self.size = grid_size(project.pixel_grid)
+        self.scale = self.size[0] // 480
         self.shots=cfg.get("shots") or []
         if not self.shots:raise ValueError("助手需根据本次剧情填写 shots")
         self.ending=cfg.get("ending",self.shots[-1]);self.cover=cfg.get("cover",next((sh for sh in self.shots if sh.get("cast")),self.shots[0]))
         self.all_shots=self.shots+[self.ending,self.cover]
-        for shot in self.all_shots:
+        self.cameras = [camera_spec(shot.get("camera", cfg.get("camera", "fixed"))) for shot in self.all_shots[:-1]] + [camera_spec("fixed")]
+        self.spatial = None
+        for shot, camera in zip(self.all_shots, self.cameras):
             self.require(shot["scene"],"scene")
             if "foreground" in shot:self.require(shot["foreground"],"foreground")
+            if camera["mode"] == "spatial":
+                from spatial import validate
+                validate(camera, shot, self.assets)
+            if camera["mode"] == "through" and not (shot.get("foreground") or shot.get("layers")):
+                raise ValueError("穿越镜头需要有透明开口的本项目前景")
+            scene_depth = finite(shot.get("scene_depth", 3.5))
+            if scene_depth <= 0 or finite(shot.get("scene_overscan", background_margin(camera))) < 1:
+                raise ValueError("远景深度须为正，远景留边倍数至少为 1")
+            for layer in shot.get("layers", []):
+                self.require(layer["asset"], "foreground")
+            for obj in [*shot.get("layers", []), *shot.get("cast", [])]:
+                if not 0 < finite(obj.get("depth", 1.9)) < scene_depth:
+                    raise ValueError("人物和遮挡层深度须介于镜头起点与远景之间")
+            if "foreground" in shot and not 0 < finite(shot.get("foreground_depth", .85)) < scene_depth:
+                raise ValueError("前景深度须介于镜头起点与远景之间")
             for actor in shot.get("cast",[]):
                 self.require(actor["asset"],"character")
                 for k in ("x","foot","to_x","to_foot"):
@@ -104,31 +125,88 @@ class Film:
         shot=self.all_shots[si]
         ids=[shot["scene"]]+[c["asset"] for c in shot.get("cast",[])]
         if "foreground" in shot:ids.append(shot["foreground"])
+        ids.extend(layer["asset"] for layer in shot.get("layers", []))
+        ids.extend(dict.fromkeys(face["asset"] for face in shot.get("surfaces", [])))
         return palette_for([bitmap(self.assets[k][0]) for k in ids])
-    @lru_cache(256)
-    def cel(self,si,key,k,height=0,flip=False):
-        paths=self.assets[key];im=reduced(bitmap(paths[k%len(paths)]),self.palette(si))
-        if height:im=im.resize((max(1,round(im.width*height/im.height)),height),NEAR)
+    @lru_cache(40)
+    def cel(self, si, key, k, height=0, flip=False):
+        paths = self.assets[key]
+        k %= len(paths)
+        spec = self.project.design[key]
+        if self.scale > 1 and spec["kind"] in ("scene", "foreground"):
+            # Registration also keeps the original, before its classic-grid reduction.
+            cols, rows = int(spec.get("cols", 1)), int(spec.get("rows", 1))
+            x, y = k % cols, k // cols
+            with Image.open(self.records[key]["original_path"]) as master:
+                w, h = master.size
+                tile = master.crop((round(x*w/cols), round(y*h/rows),
+                                    round((x+1)*w/cols), round((y+1)*h/rows)))
+            if spec["kind"] == "scene":
+                tile = tile.convert("RGB")
+            else:
+                tile.putalpha(tile.getchannel("A").point(lambda n: 255 if n >= 128 else 0))
+            tile = ImageOps.fit(tile, self.size, method=NEAR)
+        else:
+            tile = bitmap(paths[k])
+        im = reduced(tile, self.palette(si))
+        if height:
+            im = im.resize((max(1, round(im.width*height/im.height)), height), NEAR)
         return ImageOps.mirror(im) if flip else im
-    def stage(self,si,f,u):
-        shot=self.all_shots[si];tick=f//2*2;idx=int(tick*shot.get("fps",8)/30)
-        im=self.cel(si,shot["scene"],idx%len(self.assets[shot["scene"]])).copy()
-        for c in shot.get("cast",[]):
-            key=c["asset"];index=int(tick*c.get("fps",8)/30)%len(self.assets[key])
-            sprite=self.cel(si,key,index,c.get("height",53),c.get("flip",False))
-            x=round(c["x"]+(c.get("to_x",c["x"])-c["x"])*u);y=round(c["foot"]+(c.get("to_foot",c["foot"])-c["foot"])*u)
-            im.paste(sprite,(x-sprite.width//2,y-sprite.height),sprite)
+
+    def stage(self, si, f, u):
+        shot = self.all_shots[si]
+        camera = self.cameras[si]
+        moving = camera["mode"] != "fixed"
+        position = pose(camera, u)
+        tick = f//2*2
+        idx = int(tick*shot.get("fps", 8)/30)
+        bg = shot["scene"]
+        im = self.cel(si, bg, idx % len(self.assets[bg]))
+        if camera["mode"] == "spatial":
+            if self.spatial is None:
+                from spatial import SpatialStage
+                self.spatial = SpatialStage(self)
+            im = self.spatial.render(si, f, u, im)
+        elif moving:
+            im = project_plane(im, position, shot.get("scene_depth", 3.5),
+                               shot.get("scene_overscan", background_margin(camera)), background=True)
+        im = im.copy()
+        planes = []
+        for c in shot.get("cast", []):
+            key = c["asset"]
+            index = int(tick*c.get("fps", 8)/30) % len(self.assets[key])
+            sprite = self.cel(si, key, index, round(c.get("height", 53)*self.scale), c.get("flip", False))
+            x = round((c["x"] + (c.get("to_x", c["x"])-c["x"])*u)*self.scale)
+            y = round((c["foot"] + (c.get("to_foot", c["foot"])-c["foot"])*u)*self.scale)
+            planes.append((c.get("depth", 1.9), sprite, (x-sprite.width//2, y-sprite.height)))
+        layers = list(shot.get("layers", []))
         if "foreground" in shot:
-            k=shot["foreground"];fg=self.cel(si,k,idx%len(self.assets[k]));im.paste(fg,(0,0),fg)
-        fx=shot.get("fx")
+            layers.append({"asset": shot["foreground"], "depth": shot.get("foreground_depth", .85)})
+        for layer in layers:
+            key = layer["asset"]
+            planes.append((layer.get("depth", .85), self.cel(si, key, idx % len(self.assets[key])), (0,0)))
+        for depth, art, anchor in sorted(planes, key=lambda item: -item[0]):
+            if moving:
+                if art.size != self.size or anchor != (0,0):
+                    plane = Image.new("RGBA", self.size)
+                    plane.paste(art, anchor)
+                else:
+                    plane = art
+                art = project_plane(plane, position, depth)
+                if art is None:
+                    continue
+                anchor = (0,0)
+            im.paste(art, anchor, art)
+        fx = shot.get("fx")
         if fx:
-            d=ImageDraw.Draw(im)
+            d = ImageDraw.Draw(im)
             for j in range(35):
-                x=(j*73+(tick//3 if fx!="stars" else 0))%480;y=(j*31+tick//2)%255
-                if fx=="rain":d.line([(x,y),(x-1,y+3)],fill=BLUE)
-                elif fx=="snow":d.point((x,y),fill=WHITE)
-                elif fx=="embers":d.point((x,249-y),fill=GOLD)
-                elif fx=="stars" and (tick//5+j)%7<2:d.point((x,(j*29)%135),fill=WHITE)
+                x = ((j*73+(tick//3 if fx != "stars" else 0))%480)*self.scale
+                y = ((j*31+tick//2)%255)*self.scale
+                if fx == "rain": d.line([(x,y),(x-self.scale,y+3*self.scale)],fill=BLUE)
+                elif fx == "snow": d.point((x,y),fill=WHITE)
+                elif fx == "embers": d.point((x,249*self.scale-y),fill=GOLD)
+                elif fx == "stars" and (tick//5+j)%7<2: d.point((x,((j*29)%135)*self.scale),fill=WHITE)
         return im
     def visual(self,index,f):
         r=self.timeline[index];u=max(0,min(1,(f-r["start"])/max(1,r["stop"]-r["start"]-1)))
@@ -158,8 +236,10 @@ class Film:
         i=bisect.bisect_right(self.cuts,f)-1;r=self.timeline[i];s=self.all_shots[r["shot"]];local=f-r["a"]
         im=self.visual(i,f)
         if i and local<3 and r["shot"]!=self.timeline[i-1]["shot"]:
-            im=Image.composite(im,self.visual(i-1,r["a"]-1),DITHER[local])
+            im=Image.composite(im,self.visual(i-1,r["a"]-1),dither_mask(self.size,local))
         ar=np.asarray(im).copy();ar[3::4]=(ar[3::4].astype("uint16")*245//255).astype("uint8");im=Image.fromarray(ar)
+        stage = im
+        im = Image.new("RGBA", (480, 270))
         d=ImageDraw.Draw(im);level=float(self.bands[f].mean())
         box(im,(5,4,142,28));caption(im,(10,7,69,18),s.get("name",self.cfg.get("player","旅人")),align="left")
         caption(im,(76,7,138,18),f"{s.get('metric','记忆')} {int(level*100)}%",GOLD)
@@ -186,26 +266,34 @@ class Film:
             else:
                 x=423-layer.width;y=217;box(im,(x-12,215,430,234))
             im.paste(layer,(x,y),layer)
-        return im
+        overlay = im if self.scale == 1 else im.resize(self.size, NEAR)
+        stage.paste(overlay, (0,0), overlay)
+        return stage
     def covers(self,directory):
         si=len(self.all_shots)-1;s=self.cover;result=[]
         for vertical,w,h,outsize in [(True,120,160,(1080,1440)),(False,192,108,(1920,1080))]:
             scene=self.cel(si,s["scene"],0)
-            bg=ImageOps.fit(scene,(w,h),method=NEAR,centering=(s.get("focus",.5),.5))
+            cover_size = (w,h) if self.scale == 1 else tuple(v//(2 if self.scale == 2 else 1) for v in outsize)
+            factor = cover_size[0]/w
+            bg=ImageOps.fit(scene,cover_size,method=NEAR,centering=(s.get("focus",.5),.5))
             cast=s["cast"];xy=s.get("portrait" if vertical else "landscape")
             if xy is not None and len(xy)!=len(cast):raise ValueError("封面站位数量与小人数量不一致")
             for j,c in enumerate(cast):
                 x,y,z=xy[j] if xy else (w*(.5+(j-(len(cast)-1)/2)*min(.27,.7/len(cast))),h*.82,h*(.27 if vertical else .31))
-                cel=self.cel(si,c["asset"],0,round(z),c.get("flip",False));x=round(x);y=round(y)
+                cel=self.cel(si,c["asset"],0,round(z*factor),c.get("flip",False));x=round(x*factor);y=round(y*factor)
                 pad=3 if vertical else 10
-                if x-cel.width//2<pad or x+(cel.width+1)//2>w-pad or y>h-9 or y-cel.height<0:raise ValueError("请调整本项目封面小人的站位，让主角完整落在安全区")
+                if x-cel.width//2<pad*factor or x+(cel.width+1)//2>(w-pad)*factor or y>(h-9)*factor or y-cel.height<0:raise ValueError("请调整本项目封面小人的站位，让主角完整落在安全区")
                 bg.paste(cel,(x-cel.width//2,y-cel.height),cel)
+            art = bg
+            bg = Image.new("RGBA", (w,h))
             left,right=(6,w-7) if vertical else (20,w-21);y=12 if vertical else 6
             box(bg,(left,y,right,y+27),GOLD);caption(bg,(left+3,y+3,right-3,y+23),self.title,GOLD,3)
             sub=self.cfg.get("subtitle","")
             if sub:box(bg,(left+8,y+29,right-8,y+42));caption(bg,(left+10,y+30,right-10,y+40),sub,WHITE)
             d=ImageDraw.Draw(bg);d.rectangle((0,h-10,w,h),fill=NAVY);caption(bg,(8,h-9,w-9,h-2),"PRESS START",WHITE)
-            bg=bg.quantize(colors=16,dither=Image.Dither.NONE)
+            titles = bg.resize(cover_size, NEAR)
+            art.paste(titles, (0,0), titles)
+            bg=art.quantize(colors=16,dither=Image.Dither.NONE)
             name=directory/("cover-3x4.png" if vertical else "cover-16x9.png")
             bg.resize(outsize,NEAR).save(name,optimize=True);result.append(name)
         return result
@@ -213,3 +301,7 @@ yy,xx=np.indices((270,480))
 rank=np.array([[0,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]])[(yy//2)%4,(xx//2)%4]
 DITHER=[Image.fromarray(np.uint8(rank<z)*255) for z in (4,8,12)]
 
+
+@lru_cache(9)
+def dither_mask(size, step):
+    return DITHER[step] if size == (480,270) else DITHER[step].resize(size, NEAR)
